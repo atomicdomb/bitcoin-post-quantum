@@ -27,6 +27,10 @@
 // Maximum number of bytes pushable to the stack
 static const unsigned int MAX_SCRIPT_ELEMENT_SIZE = 520;
 
+// Maximum number of bytes pushable to the stack in tapscript leaf version 0xc2,
+// which has to hold a SHRINCS signature (at most 5777 bytes) in one element
+static const unsigned int MAX_PQ_TAPSCRIPT_ELEMENT_SIZE = 6000;
+
 // Maximum number of non-push operations per script
 static const int MAX_OPS_PER_SCRIPT = 201;
 

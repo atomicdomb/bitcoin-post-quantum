@@ -8,10 +8,13 @@
 #include <crypto/ripemd160.h>
 #include <crypto/sha1.h>
 #include <crypto/sha256.h>
+#include <crypto/shrincs.h>
 #include <pubkey.h>
 #include <script/script.h>
 #include <tinyformat.h>
 #include <uint256.h>
+
+#include <algorithm>
 
 typedef std::vector<unsigned char> valtype;
 
@@ -364,6 +367,44 @@ static bool EvalChecksigTapscript(const valtype& sig, const valtype& pubkey, Scr
             return set_error(serror, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
         }
     }
+    if (execdata.m_pq_tapscript) {
+        // Leaf version 0xc2: the first byte of the public key is an algorithm flag.
+        if (pubkey.size() == 0) {
+            return set_error(serror, SCRIPT_ERR_TAPSCRIPT_EMPTY_PUBKEY);
+        }
+        const std::span key{std::span{pubkey}.subspan(1)};
+        switch (pubkey[0]) {
+        case PQ_TAPSCRIPT_ALGO_SHRINCS:
+            // A key of the wrong size for a defined algorithm can never be signed for,
+            // so it fails the script instead of becoming an upgradable key type.
+            if (key.size() != shrincs::PUBKEY_SIZE) {
+                return set_error(serror, SCRIPT_ERR_TAPSCRIPT_PQ_PUBKEY_SIZE);
+            }
+            if (success && !checker.CheckShrincsSignature(sig, key, sigversion, execdata, serror)) {
+                return false; // serror is set
+            }
+            break;
+        case PQ_TAPSCRIPT_ALGO_SCHNORR:
+            if (key.size() != 32) {
+                return set_error(serror, SCRIPT_ERR_TAPSCRIPT_PQ_PUBKEY_SIZE);
+            }
+            if (success && !checker.CheckSchnorrSignature(sig, key, sigversion, execdata, serror)) {
+                return false; // serror is set
+            }
+            break;
+        default:
+            /*
+             *  New algorithm flag softforks should be defined before this `default` label.
+             *  Like the upgradable public key versions of BIP 342, the new code should not do
+             *  anything but fail the script execution.
+             */
+            if ((flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) != 0) {
+                return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE);
+            }
+        }
+        return true;
+    }
+
     if (pubkey.size() == 0) {
         return set_error(serror, SCRIPT_ERR_TAPSCRIPT_EMPTY_PUBKEY);
     } else if (pubkey.size() == 32) {
@@ -430,6 +471,9 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
     }
     int nOpCount = 0;
     bool fRequireMinimal = (flags & SCRIPT_VERIFY_MINIMALDATA) != 0;
+    // Leaf version 0xc2 admits larger stack elements, so that a SHRINCS signature fits in one.
+    assert(!execdata.m_pq_tapscript || sigversion == SigVersion::TAPSCRIPT);
+    const unsigned int max_element_size{execdata.m_pq_tapscript ? MAX_PQ_TAPSCRIPT_ELEMENT_SIZE : MAX_SCRIPT_ELEMENT_SIZE};
     uint32_t opcode_pos = 0;
     execdata.m_codeseparator_pos = 0xFFFFFFFFUL;
     execdata.m_codeseparator_pos_init = true;
@@ -444,7 +488,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
             //
             if (!script.GetOp(pc, opcode, vchPushValue))
                 return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
-            if (vchPushValue.size() > MAX_SCRIPT_ELEMENT_SIZE)
+            if (vchPushValue.size() > max_element_size)
                 return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
 
             if (sigversion == SigVersion::BASE || sigversion == SigVersion::WITNESS_V0) {
@@ -1416,9 +1460,10 @@ void PrecomputedTransactionData::Init(const T& txTo, std::vector<CTxOut>&& spent
     for (size_t inpos = 0; inpos < txTo.vin.size() && !(uses_bip143_segwit && uses_bip341_taproot); ++inpos) {
         if (!txTo.vin[inpos].scriptWitness.IsNull()) {
             if (m_spent_outputs_ready && m_spent_outputs[inpos].scriptPubKey.size() == 2 + WITNESS_V1_TAPROOT_SIZE &&
-                m_spent_outputs[inpos].scriptPubKey[0] == OP_1) {
+                (m_spent_outputs[inpos].scriptPubKey[0] == OP_1 || m_spent_outputs[inpos].scriptPubKey[0] == OP_2)) {
                 // Treat every witness-bearing spend with 34-byte scriptPubKey that starts with OP_1 as a Taproot
-                // spend. This only works if spent_outputs was provided as well, but if it wasn't, actual validation
+                // spend, and with OP_2 as a P2MR spend, which uses the same signature message (BIP 360).
+                // This only works if spent_outputs was provided as well, but if it wasn't, actual validation
                 // will fail anyway. Note that this branch may trigger for scriptPubKeys that aren't actually segwit
                 // but in that case validation will fail as SCRIPT_ERR_WITNESS_UNEXPECTED anyway.
                 uses_bip341_taproot = true;
@@ -1742,6 +1787,35 @@ bool GenericTransactionSignatureChecker<T>::CheckSchnorrSignature(std::span<cons
 }
 
 template <class T>
+bool GenericTransactionSignatureChecker<T>::VerifyShrincsSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, const uint256& sighash) const
+{
+    // The signature message is the 32-byte sighash and the context string is empty.
+    return shrincs::Verify(sighash, sig, /*ctx=*/{}, pubkey);
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::CheckShrincsSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const
+{
+    assert(sigversion == SigVersion::TAPSCRIPT);
+    // The caller is responsible for enforcing the public key size, and for treating empty signatures specially.
+    assert(pubkey.size() == shrincs::PUBKEY_SIZE);
+    // Reject sizes no signature can have before hashing anything. The verifier itself checks the
+    // exact size, which depends on the first byte of the signature.
+    if (sig.size() < shrincs::STATEFUL_SIGNATURE_SIZE_MIN || sig.size() > shrincs::SIGNATURE_SIZE_MAX) {
+        return set_error(serror, SCRIPT_ERR_SHRINCS_SIG_SIZE);
+    }
+
+    // A SHRINCS signature carries no hash type byte: it always signs the SIGHASH_DEFAULT message.
+    uint256 sighash;
+    if (!this->txdata) return HandleMissingData(m_mdb);
+    if (!SignatureHashSchnorr(sighash, execdata, *txTo, nIn, SIGHASH_DEFAULT, sigversion, *this->txdata, m_mdb)) {
+        return set_error(serror, SCRIPT_ERR_SHRINCS_SIG);
+    }
+    if (!VerifyShrincsSignature(sig, pubkey, sighash)) return set_error(serror, SCRIPT_ERR_SHRINCS_SIG);
+    return true;
+}
+
+template <class T>
 bool GenericTransactionSignatureChecker<T>::CheckLockTime(const CScriptNum& nLockTime) const
 {
     // There are two kinds of nLockTime: lock-by-blockheight
@@ -1856,8 +1930,10 @@ static bool ExecuteWitnessScript(const std::span<const valtype>& stack_span, con
     }
 
     // Disallow stack item size > MAX_SCRIPT_ELEMENT_SIZE in witness stack
+    // (MAX_PQ_TAPSCRIPT_ELEMENT_SIZE in tapscript leaf version 0xc2)
+    const unsigned int max_element_size{execdata.m_pq_tapscript ? MAX_PQ_TAPSCRIPT_ELEMENT_SIZE : MAX_SCRIPT_ELEMENT_SIZE};
     for (const valtype& elem : stack) {
-        if (elem.size() > MAX_SCRIPT_ELEMENT_SIZE) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
+        if (elem.size() > max_element_size) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
     }
 
     // Run the script interpreter.
@@ -1898,6 +1974,42 @@ uint256 ComputeTaprootMerkleRoot(std::span<const unsigned char> control, const u
         k = ComputeTapbranchHash(k, node);
     }
     return k;
+}
+
+uint256 ComputeP2MRMerkleRoot(std::span<const unsigned char> control, const uint256& tapleaf_hash)
+{
+    assert(control.size() >= P2MR_CONTROL_BASE_SIZE);
+    assert(control.size() <= P2MR_CONTROL_MAX_SIZE);
+    assert((control.size() - P2MR_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE == 0);
+
+    const size_t path_len{(control.size() - P2MR_CONTROL_BASE_SIZE) / TAPROOT_CONTROL_NODE_SIZE};
+    uint256 k = tapleaf_hash;
+    for (size_t i = 0; i < path_len; ++i) {
+        std::span node{control.subspan(P2MR_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * i, TAPROOT_CONTROL_NODE_SIZE)};
+        k = ComputeTapbranchHash(k, node);
+    }
+    return k;
+}
+
+/** Execute the leaf script of a P2TR or P2MR script path spend, whose commitment has been verified.
+ *
+ *  stack holds the witness elements that remain after removing the annex, the control block and the script.
+ */
+static bool ExecuteTapleaf(uint8_t leaf_version, const valtype& script, const std::span<const valtype>& stack, const CScriptWitness& witness, script_verify_flags flags, const BaseSignatureChecker& checker, ScriptExecutionData& execdata, ScriptError* serror)
+{
+    const bool pq_tapscript{leaf_version == TAPROOT_LEAF_TAPSCRIPT_PQ && (flags & SCRIPT_VERIFY_TAPSCRIPT_PQ) != 0};
+    if (leaf_version == TAPROOT_LEAF_TAPSCRIPT || pq_tapscript) {
+        // Tapscript (leaf version 0xc0), or tapscript with algorithm-flagged public keys (leaf version 0xc2)
+        const CScript exec_script{script.begin(), script.end()};
+        execdata.m_pq_tapscript = pq_tapscript;
+        execdata.m_validation_weight_left = ::GetSerializeSize(witness.stack) + VALIDATION_WEIGHT_OFFSET;
+        execdata.m_validation_weight_left_init = true;
+        return ExecuteWitnessScript(stack, exec_script, flags, SigVersion::TAPSCRIPT, checker, execdata, serror);
+    }
+    if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) {
+        return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
+    }
+    return set_success(serror);
 }
 
 static bool VerifyTaprootCommitment(const std::vector<unsigned char>& control, const std::vector<unsigned char>& program, const uint256& tapleaf_hash)
@@ -1975,18 +2087,47 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
                 return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
             }
             execdata.m_tapleaf_hash_init = true;
-            if ((control[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT) {
-                // Tapscript (leaf version 0xc0)
-                exec_script = CScript(script.begin(), script.end());
-                execdata.m_validation_weight_left = ::GetSerializeSize(witness.stack) + VALIDATION_WEIGHT_OFFSET;
-                execdata.m_validation_weight_left_init = true;
-                return ExecuteWitnessScript(stack, exec_script, flags, SigVersion::TAPSCRIPT, checker, execdata, serror);
-            }
-            if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) {
-                return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
-            }
+            return ExecuteTapleaf(control[0] & TAPROOT_LEAF_MASK, script, stack, witness, flags, checker, execdata, serror);
+        }
+    } else if (witversion == 2 && program.size() == WITNESS_V2_P2MR_SIZE && !is_p2sh && (flags & SCRIPT_VERIFY_P2MR)) {
+        // BIP360 P2MR: 32-byte non-P2SH witness v2 program (which is the Merkle root of a script tree).
+        // This follows the script path of BIP341, without an internal key and its tweak.
+        if (stack.size() == 0) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY);
+        if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_P2MR_WITNESS_SIZE);
+        if (!stack.back().empty() && stack.back()[0] == ANNEX_TAG) {
+            // An annex must leave a script and a control block behind.
+            if (stack.size() == 2) return set_error(serror, SCRIPT_ERR_P2MR_WITNESS_SIZE);
+            // Drop annex (this is non-standard; see IsWitnessStandard)
+            const valtype& annex = SpanPopBack(stack);
+            execdata.m_annex_hash = (HashWriter{} << annex).GetSHA256();
+            execdata.m_annex_present = true;
+        } else {
+            execdata.m_annex_present = false;
+        }
+        execdata.m_annex_init = true;
+
+        const valtype& control = SpanPopBack(stack);
+        const valtype& script = SpanPopBack(stack);
+        if (control.size() < P2MR_CONTROL_BASE_SIZE || control.size() > P2MR_CONTROL_MAX_SIZE || ((control.size() - P2MR_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE) != 0) {
+            return set_error(serror, SCRIPT_ERR_P2MR_WRONG_CONTROL_SIZE);
+        }
+        // The lowest bit of the control byte carries the output key parity in P2TR. P2MR has no
+        // output key, and requires the bit to be set.
+        if ((control[0] & ~TAPROOT_LEAF_MASK) != 1) {
+            return set_error(serror, SCRIPT_ERR_P2MR_CONTROL_BYTE);
+        }
+        execdata.m_tapleaf_hash = ComputeTapleafHash(control[0] & TAPROOT_LEAF_MASK, script);
+        const uint256 merkle_root{ComputeP2MRMerkleRoot(control, execdata.m_tapleaf_hash)};
+        if (!std::equal(merkle_root.begin(), merkle_root.end(), program.begin())) {
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        }
+        execdata.m_tapleaf_hash_init = true;
+        if (control.size() == P2MR_CONTROL_BASE_SIZE) {
+            // A script tree of depth zero is anyone-can-spend: its only leaf script is not executed
+            // (BIP 360 version 0.12.0). Such spends are non-standard; see IsWitnessStandard.
             return set_success(serror);
         }
+        return ExecuteTapleaf(control[0] & TAPROOT_LEAF_MASK, script, stack, witness, flags, checker, execdata, serror);
     } else if (!is_p2sh && CScript::IsPayToAnchor(witversion, program)) {
         return true;
     } else {
@@ -2190,6 +2331,8 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
         FLAG_NAME(DISCOURAGE_UPGRADABLE_PUBKEYTYPE),
         FLAG_NAME(DISCOURAGE_OP_SUCCESS),
         FLAG_NAME(DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
+        FLAG_NAME(P2MR),
+        FLAG_NAME(TAPSCRIPT_PQ),
     };
 #undef FLAG_NAME
     return g_names_to_enum;

@@ -72,6 +72,7 @@ add_executable(test_bitcoin
   node_init_tests.cpp
   node_warnings_tests.cpp
   orphanage_tests.cpp
+  p2mr_tests.cpp
   pcp_tests.cpp
   peerman_tests.cpp
   pmt_tests.cpp
@@ -99,6 +100,7 @@ add_executable(test_bitcoin
   serfloat_tests.cpp
   serialize_tests.cpp
   settings_tests.cpp
+  shrincs_tests.cpp
   sighash_tests.cpp
   sigopcount_tests.cpp
   skiplist_tests.cpp
@@ -143,10 +145,14 @@ include(TargetDataSources)
 target_json_data_sources(test_bitcoin
   data/base58_encode_decode.json
   data/bip341_wallet_vectors.json
+  data/bip360_p2mr_construction.json
+  data/bip360_p2mr_spending.json
   data/blockfilters.json
   data/key_io_invalid.json
   data/key_io_valid.json
+  data/pq_script_vectors.json
   data/script_tests.json
+  data/shrincs_vectors.json
   data/sighash.json
   data/tx_invalid.json
   data/tx_valid.json

@@ -22,6 +22,7 @@ from test_framework.messages import (
     TX_MAX_STANDARD_VERSION,
     WITNESS_SCALE_FACTOR,
 )
+from test_framework.p2mr import LEAF_VERSION_TAPSCRIPT_PQ
 from test_framework.script import (
     ANNEX_TAG,
     BIP341_sha_amounts,
@@ -848,6 +849,11 @@ def spenders_taproot_active():
     for p2sh in [False, True]:
         for witver in range(1, 17):
             for witlen in [20, 31, 32, 33]:
+                if not p2sh and witver == 2 and witlen == 32:
+                    # Witness version 2 with a 32-byte program is P2MR (BIP 360), which has its
+                    # own spending rules; see feature_p2mr_shrincs.py.
+                    continue
+
                 def mutate(spk):
                     prog = spk[2:]
                     assert len(prog) == 32
@@ -1144,8 +1150,9 @@ def spenders_taproot_active():
 
     # Future leaf versions
     for leafver in range(0, 0x100, 2):
-        if leafver == LEAF_VERSION_TAPSCRIPT or leafver == ANNEX_TAG:
-            # Skip the defined LEAF_VERSION_TAPSCRIPT, and the ANNEX_TAG which is not usable as leaf version
+        if leafver == LEAF_VERSION_TAPSCRIPT or leafver == LEAF_VERSION_TAPSCRIPT_PQ or leafver == ANNEX_TAG:
+            # Skip the defined LEAF_VERSION_TAPSCRIPT and LEAF_VERSION_TAPSCRIPT_PQ (the latter is
+            # tested in feature_p2mr_shrincs.py), and the ANNEX_TAG which is not usable as leaf version
             continue
         scripts = [
             ("bare_c0", CScript([OP_NOP])),

@@ -248,6 +248,27 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
     return true;
 }
 
+/** Check the policy limit on the size of the initial stack items of a tapscript.
+ *  Leaf versions without defined semantics have no limit here; the script flags
+ *  that discourage them make their spends non-standard. */
+static bool IsStandardTapleafStack(uint8_t leaf_version, std::span<const std::vector<unsigned char>> stack)
+{
+    size_t max_item_size;
+    if (leaf_version == TAPROOT_LEAF_TAPSCRIPT) {
+        // Leaf version 0xc0 (aka Tapscript, see BIP 342)
+        max_item_size = MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE;
+    } else if (leaf_version == TAPROOT_LEAF_TAPSCRIPT_PQ) {
+        // Leaf version 0xc2, whose stack has to hold SHRINCS signatures
+        max_item_size = MAX_STANDARD_PQ_TAPSCRIPT_STACK_ITEM_SIZE;
+    } else {
+        return true;
+    }
+    for (const auto& item : stack) {
+        if (item.size() > max_item_size) return false;
+    }
+    return true;
+}
+
 bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 {
     if (tx.IsCoinBase())
@@ -319,12 +340,7 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
                 const auto& control_block = SpanPopBack(stack);
                 SpanPopBack(stack); // Ignore script
                 if (control_block.empty()) return false; // Empty control block is invalid
-                if ((control_block[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT) {
-                    // Leaf version 0xc0 (aka Tapscript, see BIP 342)
-                    for (const auto& item : stack) {
-                        if (item.size() > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE) return false;
-                    }
-                }
+                if (!IsStandardTapleafStack(control_block[0] & TAPROOT_LEAF_MASK, stack)) return false;
             } else if (stack.size() == 1) {
                 // Key path spend (1 stack element after removing optional annex)
                 // (no policy rules apply)
@@ -332,6 +348,28 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
                 // 0 stack elements; this is already invalid by consensus rules
                 return false;
             }
+        }
+
+        // Check policy limits for P2MR spends:
+        // - the stack item size limits of the leaf version
+        // - No annexes
+        // - No script trees of depth zero
+        if (witnessversion == 2 && witnessprogram.size() == WITNESS_V2_P2MR_SIZE && !p2sh) {
+            // P2MR spend (non-P2SH-wrapped, version 2, witness program size 32; see BIP 360)
+            std::span stack{tx.vin[i].scriptWitness.stack};
+            // Fewer than 2 stack elements is already invalid by consensus rules
+            if (stack.size() < 2) return false;
+            if (!stack.back().empty() && stack.back()[0] == ANNEX_TAG) {
+                // Annexes are nonstandard as long as no semantics are defined for them.
+                return false;
+            }
+            const auto& control_block = SpanPopBack(stack);
+            SpanPopBack(stack); // Ignore script
+            if (control_block.empty()) return false; // Empty control block is invalid
+            // A control block without a Merkle path spends a script tree of depth zero. Consensus
+            // does not execute its leaf script, which makes the output anyone-can-spend.
+            if (control_block.size() == P2MR_CONTROL_BASE_SIZE) return false;
+            if (!IsStandardTapleafStack(control_block[0] & TAPROOT_LEAF_MASK, stack)) return false;
         }
     }
     return true;

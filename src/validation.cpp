@@ -1143,7 +1143,13 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     const CTransaction& tx = *ws.m_ptx;
     TxValidationState& state = ws.m_state;
 
-    constexpr script_verify_flags scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    script_verify_flags scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    // P2MR outputs and tapscript leaf version 0xc2 are only validated as such where their rules
+    // are in force for the next block. Elsewhere they are witness programs and leaf versions
+    // reserved for upgrades, which the standard flags above refuse to relay.
+    if (DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_PQSCRIPT)) {
+        scriptVerifyFlags |= SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_TAPSCRIPT_PQ;
+    }
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -2287,6 +2293,11 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
     // Enforce BIP147 NULLDUMMY (activated simultaneously with segwit)
     if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_SEGWIT)) {
         flags |= SCRIPT_VERIFY_NULLDUMMY;
+    }
+
+    // Enforce P2MR (BIP360) and tapscript leaf version 0xc2 with SHRINCS signatures
+    if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_PQSCRIPT)) {
+        flags |= SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_TAPSCRIPT_PQ;
     }
 
     return flags;
